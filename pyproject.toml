@@ -7,7 +7,7 @@ name = "flight-sync"
 version = "0.1.0"
 description = "Lightweight companion-computer log uploader for PX4 ULog and ROS 2 MCAP/JSONL telemetry."
 readme = "README.md"
-license = "MIT"
+license = "Apache-2.0"
 requires-python = ">=3.10"
 authors = [{ name = "FlightAssistant Contributors" }]
 keywords = ["px4", "ulog", "ros2", "mcap", "drone", "companion-computer", "telemetry"]

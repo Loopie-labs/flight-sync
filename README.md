@@ -1,7 +1,7 @@
 # flight-sync
 
 [![CI](https://github.com/Loopie-labs/flight-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/Loopie-labs/flight-sync/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 Lightweight, offline-first companion-computer log uploader (`fa-sync`) for PX4 `.ulg` flight logs and optional ROS 2 `.mcap` / `.jsonl` companion telemetry.
 
@@ -21,7 +21,7 @@ Runs on Jetson, VOXL, Raspberry Pi, and standard Linux hosts with **zero third-p
 Install with `pipx` (recommended on companion computers):
 
 ```bash
-pipx install git+https://github.com/Loopie-labs/flight-sync.git
+pipx install git+https://github.com/Loopie-labs/flight-sync.git@v0.1.0
 ```
 
 Or install into a virtual environment:
@@ -125,4 +125,4 @@ If you have headless Gazebo, PX4 SITL, and ROS 2 (`rosbag2_storage_mcap`) instal
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Apache-2.0 — see [LICENSE](LICENSE).
