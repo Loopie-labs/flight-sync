@@ -1,6 +1,6 @@
 # flight-sync
 
-[![CI](https://github.com/ankyAgrawal/flight-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/ankyAgrawal/flight-sync/actions/workflows/ci.yml)
+[![CI](https://github.com/Loopie-labs/flight-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/Loopie-labs/flight-sync/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Lightweight, offline-first companion-computer log uploader (`fa-sync`) for PX4 `.ulg` flight logs and optional ROS 2 `.mcap` / `.jsonl` companion telemetry.
@@ -21,13 +21,13 @@ Runs on Jetson, VOXL, Raspberry Pi, and standard Linux hosts with **zero third-p
 Install with `pipx` (recommended on companion computers):
 
 ```bash
-pipx install git+https://github.com/ankyAgrawal/flight-sync.git
+pipx install git+https://github.com/Loopie-labs/flight-sync.git
 ```
 
 Or install into a virtual environment:
 
 ```bash
-git clone https://github.com/ankyAgrawal/flight-sync.git
+git clone https://github.com/Loopie-labs/flight-sync.git
 cd flight-sync
 python3 -m venv .venv
 source .venv/bin/activate
