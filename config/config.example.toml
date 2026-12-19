@@ -1,0 +1,52 @@
+# flight-sync (fa-sync) sample configuration
+# Default mode is ULog-only. Add companion_dirs to enable ROS 2 MCAP/JSONL pairing.
+
+[agent]
+# Optional explicit vehicle identifier.
+# Falls back to FA_VEHICLE_ID env var, then system hostname.
+vehicle_id = ""
+state_db = "~/.local/state/fa-sync/queue.db"
+scan_interval_sec = 5.0
+log_format = "text"                  # "text" | "json"
+log_level = "info"                   # "debug" | "info" | "warning" | "error"
+
+[sink]
+mode = "api"                         # "api" | "dry_run"
+base_url = "https://flightassistant.app"
+api_key_env = "FA_API_KEY"           # Reads fi_... key from environment
+presign_threshold_mb = 95            # Use presigned PUT flow at/above this size
+timeout_sec = 60.0
+wait_for_ready = true                # Poll GET /v1/flights/{id} until status="ready"
+poll_interval_sec = 5.0
+poll_timeout_sec = 300.0
+dry_run_dir = "./dry-run-out"        # Used only when mode = "dry_run"
+
+[watch]
+px4_dirs = ["/var/lib/px4/log"]
+# Leave empty for ULog-only uploads, or list ROS 2 bag / JSONL directories:
+companion_dirs = []
+# companion_dirs = ["/var/lib/ros2/bags"]
+recursive = true
+settle_sec = 10.0                    # Unchanged size+mtime required before ready
+check_open_writers = true            # Skip files held open for writing (/proc/*/fd or lsof)
+min_ulog_bytes = 4096
+ignore_globs = ["*.tmp", "*.part", "*.active", "*.lock"]
+
+[pairing]
+enabled = true                       # Automatically skipped if companion_dirs is empty
+strategy = "time_window"             # Single-host clock for v0.1
+pad_before_sec = 30.0                # Companion may start before ULog
+pad_after_sec = 30.0                 # Companion may finalize after ULog
+grace_wait_sec = 20.0                # Wait for companion after ULog settles before uploading unpaired
+max_companion_mb = 100               # .mcap limit (100 MB); .jsonl/.ndjson capped at 50 MB
+
+[retry]
+max_attempts = 0                     # 0 = retry forever with capped exponential backoff
+initial_backoff_sec = 5.0
+max_backoff_sec = 1800.0             # 30 minutes
+jitter_ratio = 0.2
+
+[notify]
+print_report_url = true
+webhook_url_env = "FA_WEBHOOK_URL"   # Optional POST with upload summary JSON
+webhook_timeout_sec = 10.0
