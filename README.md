@@ -1,30 +1,37 @@
 # flight-sync
 
+[![CI](https://github.com/ankyAgrawal/flight-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/ankyAgrawal/flight-sync/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Lightweight, offline-first companion-computer log uploader (`fa-sync`) for PX4 `.ulg` flight logs and optional ROS 2 `.mcap` / `.jsonl` companion telemetry.
 
-Runs cleanly on Jetson, VOXL, Raspberry Pi, and standard Linux hosts with **zero third-party runtime dependencies on Python 3.11+** (only `tomli` on Python 3.10).
+Runs on Jetson, VOXL, Raspberry Pi, and standard Linux hosts with **zero third-party runtime dependencies on Python 3.11+** (only `tomli` on Python 3.10).
 
 ## Features
 
 - **ULog-only by default, companion opt-in:** Watch PX4 `.ulg` directories out of the box; optionally add ROS 2 `.mcap` or `.jsonl` directories to pair companion logs from the same flight window.
 - **Safe completion detection:** Ignores temp/active files, enforces size + mtime stability (`settle_sec`), checks for open writers (`/proc/*/fd` on Linux, `lsof` fallback on macOS), and validates file headers/footers (`.ulg` magic, `.mcap` header **and** footer magic, `.jsonl` trailing JSON line).
 - **1-to-1 time-window pairing:** Pairs back-to-back flights by overlap duration (tie-break: closest midpoint) on a single-host clock and attaches a lightweight JSON manifest. Never blocks `.ulg` uploads if no companion log arrives within `grace_wait_sec`.
-- **Offline-first SQLite queue:** Persists upload state (`queued` → `uploading_ulog` → `processing` → `uploading_companion` → `done` | `failed`) in WAL mode with SHA-256 deduplication and capped exponential backoff with jitter. Crash/restart mid-upload never duplicates flights.
-- **FlightAssistant `/v1/` API & custom/dry-run sinks:** Supports `https://flightassistant.app` with `fi_` API keys, self-hosted/mock endpoints, or local `dry_run` output bundles. Streams files in 1 MB chunks and uses presigned PUT for large `.ulg` files.
+- **Offline-first SQLite queue & idempotent retries:** Persists upload state (`queued` → `uploading_ulog` → `processing` → `uploading_companion` → `done` | `failed`) in WAL mode with local SHA-256 deduplication, server-side `X-Content-SHA256` idempotency, and capped exponential backoff with jitter.
+- **FlightAssistant `/v1/` API & custom/dry-run sinks:** Supports `https://flightassistant.app` with `fi_` API keys, self-hosted/mock endpoints, or local `dry_run` output bundles. Streams files in 1 MB chunks and uses presigned `PUT` for large `.ulg` files.
 - **Structured logs & optional webhook:** Text or JSON logs, optional report URL printing, and non-fatal webhook POST on completion.
 
 ## Installation
 
+Install with `pipx` (recommended on companion computers):
+
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e .
+pipx install git+https://github.com/ankyAgrawal/flight-sync.git
 ```
 
-Or with `pipx`:
+Or install into a virtual environment:
 
 ```bash
-pipx install .
+git clone https://github.com/ankyAgrawal/flight-sync.git
+cd flight-sync
+python3 -m venv .venv
+source .venv/bin/activate
+pip install .
 ```
 
 ## Quickstart
@@ -81,17 +88,18 @@ Each flight produces `<dry_run_dir>/<ulog_sha256[:12]>/` containing `manifest.js
 | Command | Description |
 | --- | --- |
 | `fa-sync run --config <path>` | Run the uploader daemon (handles `SIGINT`/`SIGTERM` cleanly). |
-| `fa-sync once --config <path>` | Perform one scan, pair, enqueue, and queue-flush pass. |
+| `fa-sync once --config <path>` | Perform one scan, pair, enqueue, and upload pass. |
 | `fa-sync status --config <path> [--json]` | Show queue counts and recent uploads. |
-| `fa-sync retry --config <path>` | Move failed jobs back to `queued` for immediate retry. |
+| `fa-sync retry --config <path>` | Requeue failed jobs for immediate retry. |
 | `fa-sync inspect --config <path>` | Show detected files, stability state, and prospective pairs without uploading. |
 | `fa-sync validate-config --config <path>` | Parse and validate the TOML configuration. |
 
 ## FlightAssistant `/v1/` API Contract
 
-1. **Create / upload `.ulg`:** `POST /v1/flights` with `Authorization: Bearer <fi_...>`
-   - Files `< presign_threshold_mb` (default `95` MB): `multipart/form-data` with field `file`.
-   - Files `>= presign_threshold_mb`: JSON `{"filename", "size"}` → streaming `PUT` to `upload.url` → `POST /v1/flights/{id}/process`.
+1. **Create / upload `.ulg`:** `POST /v1/flights` with `Authorization: Bearer <fi_...>`, `X-Content-SHA256: <sha256>`, and optional `manifest` JSON.
+   - Files `< presign_threshold_mb` (default `95` MB): `multipart/form-data` with `file`, `sha256`, and optional `manifest`.
+   - Files `>= presign_threshold_mb`: JSON `{"filename", "size", "sha256", "manifest"}` → streaming `PUT` to `upload.url` → `POST /v1/flights/{id}/process`.
+   - Repeated retries with the same `X-Content-SHA256` return `200 OK` idempotently with the existing flight record.
 2. **Wait for ready:** Poll `GET /v1/flights/{id}` until `status == "ready"` (when companion upload or `wait_for_ready = true`).
 3. **Attach companion (if paired):** `POST /v1/flights/{id}/companion` as `multipart/form-data` with `manifest` JSON and `files` (`.mcap` ≤ 100 MB or `.jsonl`/`.ndjson` ≤ 50 MB). Oversized companions are skipped with status `skipped_too_large` without failing the flight.
 
@@ -105,6 +113,14 @@ sudo cp config/fa-sync.service.template /etc/systemd/system/fa-sync.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now fa-sync
 sudo journalctl -u fa-sync -f
+```
+
+## SITL End-to-End Validation
+
+If you have headless Gazebo, PX4 SITL, and ROS 2 (`rosbag2_storage_mcap`) installed, you can run the 7-scenario validation suite (clean offboard mission, rapid back-to-back sorties, unpaired `.ulg`, mid-flight `SIGKILL`, outage + daemon restart dedup, mid-transfer TCP drop, and `RTF < 1`):
+
+```bash
+./scripts/validate_sitl.sh
 ```
 
 ## License

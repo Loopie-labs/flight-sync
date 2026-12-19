@@ -187,7 +187,11 @@ class SyncEngine:
         try:
             if job.status in ("queued", "uploading_ulog"):
                 self.queue.mark_state(job.id, "uploading_ulog")
-                result = self.sink.upload_ulog(Path(job.ulog_path))
+                result = self.sink.upload_ulog(
+                    Path(job.ulog_path),
+                    ulog_sha256=job.ulog_sha256,
+                    manifest=job.manifest,
+                )
                 flight_id = result.flight_id
                 report_url = result.report_url or report_url
 

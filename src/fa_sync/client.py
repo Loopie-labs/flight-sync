@@ -139,10 +139,16 @@ class ApiSink:
         return urllib.parse.urljoin(self._cfg.base_url + "/", str(rel).lstrip("/"))
 
     def _request_json(
-        self, method: str, path: str, body_obj: dict[str, Any] | None = None
+        self,
+        method: str,
+        path: str,
+        body_obj: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> tuple[int, Any, str]:
         url = urllib.parse.urlsplit(f"{self._cfg.base_url}{path}")
         headers = self._auth_headers()
+        if extra_headers:
+            headers.update(extra_headers)
         body_bytes: bytes | None = None
         if body_obj is not None:
             body_bytes = json.dumps(body_obj).encode("utf-8")
@@ -168,12 +174,15 @@ class ApiSink:
         path: str,
         fields: list[tuple[str, str]],
         files: list[tuple[str, Path, str]],
+        extra_headers: dict[str, str] | None = None,
     ) -> tuple[int, Any, str]:
         url = urllib.parse.urlsplit(f"{self._cfg.base_url}{path}")
         boundary = f"fa-sync-{uuid.uuid4().hex}"
         content_length, segments = _multipart_body_parts(fields, files, boundary)
 
         headers = self._auth_headers()
+        if extra_headers:
+            headers.update(extra_headers)
         headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
         headers["Content-Length"] = str(content_length)
 
@@ -240,13 +249,33 @@ class ApiSink:
             if conn is not None:
                 conn.close()
 
-    def upload_ulog(self, ulog_path: Path) -> UploadResult:
+    def upload_ulog(
+        self,
+        ulog_path: Path,
+        *,
+        ulog_sha256: str | None = None,
+        manifest: dict[str, Any] | None = None,
+    ) -> UploadResult:
+        from .metadata import sha256_file
+
         size = ulog_path.stat().st_size
+        digest = ulog_sha256 or sha256_file(ulog_path)
+        extra_headers = {"X-Content-SHA256": digest}
         threshold = int(self._cfg.presign_threshold_mb * 1024 * 1024)
 
         if size >= threshold:
+            payload: dict[str, Any] = {
+                "filename": ulog_path.name,
+                "size": size,
+                "sha256": digest,
+            }
+            if manifest is not None:
+                payload["manifest"] = manifest
             status, data, text = self._request_json(
-                "POST", "/v1/flights", {"filename": ulog_path.name, "size": size}
+                "POST",
+                "/v1/flights",
+                payload,
+                extra_headers=extra_headers,
             )
             if status not in (200, 201, 202) or not isinstance(data, dict):
                 raise SinkError(
@@ -255,32 +284,39 @@ class ApiSink:
                     retryable=_is_retryable_status(status),
                 )
             flight_id = str(data["id"])
-            upload = data.get("upload") or {}
-            put_url = upload.get("url")
-            if not put_url:
-                raise SinkError(
-                    "Server did not return upload.url for presigned upload", retryable=False
+            if status != 200:
+                upload = data.get("upload") or {}
+                put_url = upload.get("url")
+                if not put_url:
+                    raise SinkError(
+                        "Server did not return upload.url for presigned upload", retryable=False
+                    )
+                self._presigned_put(str(put_url), ulog_path, dict(upload.get("headers") or {}))
+                p_status, p_data, p_text = self._request_json(
+                    "POST", f"/v1/flights/{flight_id}/process"
                 )
-            self._presigned_put(str(put_url), ulog_path, dict(upload.get("headers") or {}))
-            p_status, p_data, p_text = self._request_json(
-                "POST", f"/v1/flights/{flight_id}/process"
-            )
-            if p_status not in (200, 201, 202) or not isinstance(p_data, dict):
-                raise SinkError(
-                    f"Process trigger failed ({p_status}): {p_text[:300]}",
-                    status_code=p_status,
-                    retryable=_is_retryable_status(p_status),
-                )
+                if p_status not in (200, 201, 202) or not isinstance(p_data, dict):
+                    raise SinkError(
+                        f"Process trigger failed ({p_status}): {p_text[:300]}",
+                        status_code=p_status,
+                        retryable=_is_retryable_status(p_status),
+                    )
+                data = p_data
             return UploadResult(
                 flight_id=flight_id,
-                status=str(p_data.get("status", "processing")),
-                report_url=self._resolve_report_url(p_data) or self._resolve_report_url(data),
+                status=str(data.get("status", "processing")),
+                report_url=self._resolve_report_url(data),
             )
+
+        fields: list[tuple[str, str]] = [("sha256", digest)]
+        if manifest is not None:
+            fields.append(("manifest", json.dumps(manifest, separators=(",", ":"))))
 
         status, data, text = self._request_multipart(
             "/v1/flights",
-            fields=[],
+            fields=fields,
             files=[("file", ulog_path, "application/octet-stream")],
+            extra_headers=extra_headers,
         )
         if status not in (200, 201, 202) or not isinstance(data, dict):
             raise SinkError(
@@ -374,10 +410,16 @@ class DryRunSink:
         out.mkdir(parents=True, exist_ok=True)
         return out
 
-    def upload_ulog(self, ulog_path: Path) -> UploadResult:
+    def upload_ulog(
+        self,
+        ulog_path: Path,
+        *,
+        ulog_sha256: str | None = None,
+        manifest: dict[str, Any] | None = None,
+    ) -> UploadResult:
         from .metadata import sha256_file
 
-        digest = sha256_file(ulog_path)[:12]
+        digest = (ulog_sha256 or sha256_file(ulog_path))[:12]
         flight_id = f"dryrun-{digest}"
         out_dir = self._dir_for(digest)
         shutil.copy2(ulog_path, out_dir / ulog_path.name)

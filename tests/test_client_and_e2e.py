@@ -62,6 +62,8 @@ class MockState:
         self.webhooks: list[dict[str, Any]] = []
         self.presigned_blobs: dict[str, bytes] = {}
         self.auth_headers: list[str] = []
+        self.sha_headers: list[str] = []
+        self.initial_manifests: list[dict[str, Any] | None] = []
 
 
 def _start_mock_server() -> tuple[ThreadingHTTPServer, MockState, str]:
@@ -99,11 +101,15 @@ def _start_mock_server() -> tuple[ThreadingHTTPServer, MockState, str]:
 
             if self.path == "/v1/flights":
                 ctype = self.headers.get("Content-Type", "")
+                sha_hdr = self.headers.get("X-Content-SHA256", "")
                 if ctype.startswith("multipart/form-data"):
-                    _fields, files = _parse_multipart(ctype, body)
+                    fields, files = _parse_multipart(ctype, body)
                     fname, content = next(iter(files.items()))
                     fid = f"flt-{uuid.uuid4().hex[:8]}"
+                    init_man = json.loads(fields["manifest"]) if "manifest" in fields else None
                     with state.lock:
+                        state.sha_headers.append(sha_hdr)
+                        state.initial_manifests.append(init_man)
                         state.flights[fid] = {
                             "id": fid,
                             "filename": fname,
@@ -127,6 +133,8 @@ def _start_mock_server() -> tuple[ThreadingHTTPServer, MockState, str]:
                 data = json.loads(body.decode("utf-8"))
                 fid = f"flt-{uuid.uuid4().hex[:8]}"
                 with state.lock:
+                    state.sha_headers.append(sha_hdr)
+                    state.initial_manifests.append(data.get("manifest"))
                     state.flights[fid] = {
                         "id": fid,
                         "filename": data["filename"],
@@ -282,6 +290,9 @@ def test_paired_upload_outage_recovery_and_dedup(tmp_path: Path) -> None:
             assert rec["manifest"]["vehicle_id"] == "test-quad"
             assert rec["manifest"]["pairing"]["status"] == "paired"
             assert state.auth_headers[0] == "Bearer fi_test_key"
+            assert state.sha_headers[-1] == hashlib.sha256(ulg.read_bytes()).hexdigest()
+            assert state.initial_manifests[-1] is not None
+            assert state.initial_manifests[-1]["vehicle_id"] == "test-quad"
             assert len(state.webhooks) == 1
             assert state.webhooks[0]["flight_id"] == rec["id"]
         finally:
@@ -318,6 +329,8 @@ def test_presigned_upload_and_oversized_companion_skip(tmp_path: Path) -> None:
             assert res["completed"] == 1
             rec = next(iter(state.flights.values()))
             assert rec["ulog_sha256"] == hashlib.sha256(ulg.read_bytes()).hexdigest()
+            assert state.sha_headers[-1] == hashlib.sha256(ulg.read_bytes()).hexdigest()
+            assert state.initial_manifests[-1] is not None
             assert rec["companion"] is None
             assert engine.queue.list_recent(1)[0].companion_status == "skipped_too_large"
         finally:
