@@ -248,9 +248,13 @@ class UploadQueue:
         max_backoff_sec: float,
         jitter_ratio: float,
         max_attempts: int = 0,
+        retry_after_sec: float = 0.0,
         now: float | None = None,
     ) -> tuple[str, float]:
-        """Increment attempts and either schedule retry or mark failed."""
+        """Increment attempts and either schedule retry or mark failed.
+
+        ``retry_after_sec`` is the wait the server asked for; it may exceed ``max_backoff_sec``.
+        """
         ts = time.time() if now is None else now
         row = self._conn.execute(
             "SELECT attempts, status FROM uploads WHERE id = ?", (job_id,)
@@ -270,7 +274,10 @@ class UploadQueue:
             self._conn.commit()
             return "failed", 0.0
 
-        delay = compute_backoff(attempts, initial_backoff_sec, max_backoff_sec, jitter_ratio)
+        delay = max(
+            retry_after_sec,
+            compute_backoff(attempts, initial_backoff_sec, max_backoff_sec, jitter_ratio),
+        )
         self._conn.execute(
             """
             UPDATE uploads

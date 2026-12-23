@@ -15,6 +15,12 @@ from typing import Any
 ULOG_MAGIC = b"ULog\x01\x12\x35"
 _HASH_CHUNK = 1024 * 1024
 _ULOG_HEADER_SCAN_BYTES = 64 * 1024
+_ULOG_TAIL_BYTES = 64 * 1024
+_ULOG_MAX_MESSAGE = 8 * 1024
+_ULOG_MIN_CHAIN = 8
+_ULOG_TYPES = frozenset(b"ABCDFILMOPQRS")
+_MAX_FLIGHT_US = 7 * 24 * 3600 * 1_000_000
+MCAP_FOOTER = struct.Struct("<BQQQI")  # opcode, length, summary start, summary offsets, CRC
 _INFO_KEYS = frozenset({"ver_sw", "ver_sw_release", "sys_name", "ver_hw", "ver_sw_branch"})
 _START_NS_RE = re.compile(r"nanoseconds_since_epoch:\s*(\d+)")
 _DURATION_NS_RE = re.compile(r"duration:\s*(?:\n\s*)?nanoseconds:\s*(\d+)", re.MULTILINE)
@@ -88,9 +94,9 @@ def _parse_ulog_info_messages(path: Path) -> tuple[dict[str, str], int | None]:
 def discover_metadata(vehicle_id_override: str, ulog_path: Path | None) -> dict[str, Any]:
     """Collect best-effort vehicle/firmware metadata without failing on missing fields."""
     hostname = socket.gethostname()
-    vehicle_id = (
-        vehicle_id_override.strip() or os.environ.get("FA_VEHICLE_ID", "").strip() or hostname
-    )
+    # Never the hostname: many companions are called "ubuntu", and the server groups flights by this
+    # id when the log has none. The manifest carries the hostname in a field of its own.
+    vehicle_id = vehicle_id_override.strip() or os.environ.get("FA_VEHICLE_ID", "").strip() or None
 
     firmware: str | None = None
     git_commit: str | None = None
@@ -122,8 +128,77 @@ def discover_metadata(vehicle_id_override: str, ulog_path: Path | None) -> dict[
 
 
 def extract_ulog_window(path: Path) -> tuple[float, float]:
-    """Return estimated [start_utc_s, end_utc_s] for a PX4 ULog file."""
-    return _file_time_bounds(path)
+    """Return estimated [start_utc_s, end_utc_s] for a PX4 ULog file.
+
+    The end is the file's last write. Linux keeps no usable creation time, so the start comes from
+    the length of the log itself.
+    """
+    start, end = _file_time_bounds(path)
+    duration = _ulog_duration_s(path)
+    return (end - duration, end) if duration is not None else (start, end)
+
+
+def _ulog_duration_s(path: Path) -> float | None:
+    """Seconds from the header's timestamp to the last data message, read from the file's tail."""
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(16)
+            size = fh.seek(0, os.SEEK_END)
+            fh.seek(max(16, size - _ULOG_TAIL_BYTES))
+            tail = fh.read()
+    except OSError:
+        return None
+    if len(header) < 16 or not header.startswith(ULOG_MAGIC):
+        return None
+    start_us = struct.unpack_from("<Q", header, 8)[0]
+
+    # The tail starts in the middle of a message. The right offset is the one from which every
+    # message is valid up to the end of the file; the last message may be cut off by a power loss.
+    for offset in range(min(_ULOG_MAX_MESSAGE, len(tail))):
+        pos, count, last_us = offset, 0, 0
+        while pos + 3 <= len(tail):
+            msg_size, msg_type = struct.unpack_from("<HB", tail, pos)
+            if msg_type not in _ULOG_TYPES or msg_size == 0:
+                break
+            if msg_type == ord("D") and msg_size >= 10 and pos + 13 <= len(tail):
+                # Messages are not in time order: a rarely updated topic carries an old time.
+                last_us = max(last_us, struct.unpack_from("<Q", tail, pos + 5)[0])
+                if last_us > start_us + _MAX_FLIGHT_US:
+                    break
+            pos += 3 + msg_size
+            count += 1
+        else:
+            if count >= _ULOG_MIN_CHAIN and last_us >= start_us:
+                return (last_us - start_us) / 1e6
+    return None
+
+
+def _mcap_window(path: Path) -> tuple[float, float] | None:
+    """First and last message time from the MCAP summary's Statistics record."""
+    try:
+        with path.open("rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            footer_at = size - 8 - MCAP_FOOTER.size
+            if footer_at < 8:
+                return None
+            fh.seek(footer_at)
+            opcode, length, summary_at, _, _ = MCAP_FOOTER.unpack(fh.read(MCAP_FOOTER.size))
+            if opcode != 0x02 or length != 20 or not 8 <= summary_at < footer_at:
+                return None
+            pos = summary_at
+            while pos + 9 <= footer_at:
+                fh.seek(pos)
+                opcode, length = struct.unpack("<BQ", fh.read(9))
+                if opcode == 0x0B and length >= 42:
+                    start_ns, end_ns = struct.unpack_from("<QQ", fh.read(42), 26)
+                    # Small values are simulation time, which says nothing about the wall clock.
+                    if start_ns > 1e17 and end_ns >= start_ns:
+                        return start_ns / 1e9, end_ns / 1e9
+                    return None
+                pos += 9 + length
+    except (OSError, struct.error):
+        return None
+    return None
 
 
 def _parse_iso_or_epoch(value: Any) -> float | None:
@@ -209,6 +284,10 @@ def _parse_jsonl_window(path: Path) -> tuple[float, float] | None:
 def extract_companion_window(path: Path) -> tuple[float, float]:
     """Return estimated [start_utc_s, end_utc_s] for a companion .mcap or .jsonl log."""
     if path.suffix.lower() == ".mcap":
+        # A split bag has one metadata.yaml for all its files, so the file's own times come first.
+        window = _mcap_window(path)
+        if window is not None:
+            return window
         meta_yaml = path.parent / "metadata.yaml"
         if meta_yaml.is_file():
             parsed = _parse_ros2_metadata_yaml(meta_yaml)

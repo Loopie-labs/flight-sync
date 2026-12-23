@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flight-sync"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lightweight companion-computer log uploader for PX4 ULog and ROS 2 MCAP/JSONL telemetry."
 readme = "README.md"
 license = "Apache-2.0"

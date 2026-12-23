@@ -92,15 +92,14 @@ def _cmd_status(args: argparse.Namespace) -> int:
 def _cmd_inspect(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     watcher = DirectoryWatcher(cfg.watch)
-    # Inspect uses an immediate single-scan stability snapshot without blocking.
-    now = time.monotonic()
-    ulogs, companions, pending = watcher.scan(now_mono=now)
-    if cfg.watch.settle_sec == 0:
-        pairs, deferred = pair_artifacts(
-            ulogs, companions, cfg.pairing, bool(cfg.watch.companion_dirs), now
-        )
-    else:
-        pairs, deferred = [], []
+    ulogs, companions, pending = watcher.scan()
+    if any(reason.startswith("settling") for reason in pending.values()):
+        # Only a second look shows whether a file is still being written.
+        time.sleep(cfg.watch.settle_sec)
+        ulogs, companions, pending = watcher.scan()
+    pairs, deferred = pair_artifacts(
+        ulogs, companions, cfg.pairing, bool(cfg.watch.companion_dirs), time.monotonic()
+    )
 
     output = {
         "mode": "ulog_only"
@@ -140,6 +139,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"OK: valid config (sink={cfg.sink.mode}, "
                 f"mode={mode}, base_url={cfg.sink.base_url})"
             )
+            if cfg.sink.mode == "api" and not cfg.sink.api_key:
+                print(f"Warning: no API key. Set {cfg.sink.api_key_env}.", file=sys.stderr)
             return 0
 
         if args.command == "status":
@@ -160,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
         engine = SyncEngine(cfg)
         try:
             if args.command == "once":
-                summary = engine.run_once()
+                summary = engine.run_until_settled()
                 print(json.dumps(summary))
                 return 0
             if args.command == "run":

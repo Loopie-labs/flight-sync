@@ -8,6 +8,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from . import __version__
+
 log = logging.getLogger("fa_sync.webhook")
 
 
@@ -21,7 +23,7 @@ def send_webhook(url: str, payload: dict[str, Any], timeout_sec: float = 10.0) -
         data=body,
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "flight-sync/0.1.0",
+            "User-Agent": f"flight-sync/{__version__}",
         },
         method="POST",
     )
