@@ -13,7 +13,7 @@ Runs on Jetson, VOXL, Raspberry Pi, and standard Linux hosts with **zero third-p
 - **Safe completion detection:** Ignores temp/active files, enforces size + mtime stability (`settle_sec`), checks for open writers (`/proc/*/fd` on Linux, `lsof` fallback on macOS), and validates file headers/footers (`.ulg` magic, `.mcap` header **and** footer magic, `.jsonl` trailing JSON line).
 - **1-to-1 time-window pairing:** Pairs back-to-back flights by overlap duration (tie-break: closest midpoint) on a single-host clock and attaches a lightweight JSON manifest. Never blocks `.ulg` uploads if no companion log arrives within `grace_wait_sec`.
 - **Offline-first SQLite queue & idempotent retries:** Persists upload state (`queued` → `uploading_ulog` → `processing` → `uploading_companion` → `done` | `failed`) in WAL mode with local SHA-256 deduplication, server-side `X-Content-SHA256` idempotency, and capped exponential backoff with jitter.
-- **FlightAssistant `/v1/` API & custom/dry-run sinks:** Supports `https://flightassistant.app` with `fi_` API keys, self-hosted/mock endpoints, or local `dry_run` output bundles. Streams files in 1 MB chunks and uses presigned `PUT` for large `.ulg` files.
+- **FlightAssistant `/v1/` API & custom/dry-run sinks:** Supports `https://api.flightassistant.app` with `fi_` API keys, self-hosted/mock endpoints, or local `dry_run` output bundles. Streams files in 1 MB chunks and uses presigned `PUT` for large `.ulg` files.
 - **Structured logs & optional webhook:** Text or JSON logs, optional report URL printing, and non-fatal webhook POST on completion.
 
 ## Installation
@@ -21,7 +21,7 @@ Runs on Jetson, VOXL, Raspberry Pi, and standard Linux hosts with **zero third-p
 Install with `pipx` (recommended on companion computers):
 
 ```bash
-pipx install git+https://github.com/Loopie-labs/flight-sync.git@v0.1.0
+pipx install git+https://github.com/Loopie-labs/flight-sync.git@v0.2.0
 ```
 
 Or install into a virtual environment:
@@ -48,6 +48,8 @@ fa-sync validate-config --config config.toml
 fa-sync inspect --config config.toml
 fa-sync once --config config.toml
 ```
+
+The first run uploads every `.ulg` file already in `px4_dirs`, and each one counts towards your plan's monthly limit. Point it at an empty or trimmed folder if you only want new flights.
 
 Run continuously:
 
@@ -88,10 +90,10 @@ Each flight produces `<dry_run_dir>/<ulog_sha256[:12]>/` containing `manifest.js
 | Command | Description |
 | --- | --- |
 | `fa-sync run --config <path>` | Run the uploader daemon (handles `SIGINT`/`SIGTERM` cleanly). |
-| `fa-sync once --config <path>` | Perform one scan, pair, enqueue, and upload pass. |
+| `fa-sync once --config <path>` | Upload what is there now, then exit. Waits `settle_sec` (and `grace_wait_sec` for a companion log) first. |
 | `fa-sync status --config <path> [--json]` | Show queue counts and recent uploads. |
 | `fa-sync retry --config <path>` | Requeue failed jobs for immediate retry. |
-| `fa-sync inspect --config <path>` | Show detected files, stability state, and prospective pairs without uploading. |
+| `fa-sync inspect --config <path>` | Show detected files, stability state, and prospective pairs without uploading. Waits `settle_sec` first. |
 | `fa-sync validate-config --config <path>` | Parse and validate the TOML configuration. |
 
 ## FlightAssistant `/v1/` API Contract
@@ -106,10 +108,12 @@ Each flight produces `<dry_run_dir>/<ulog_sha256[:12]>/` containing `manifest.js
 ## systemd Service
 
 ```bash
-sudo mkdir -p /etc/flight-sync /var/lib/flight-sync
+sudo mkdir -p /etc/flight-sync
 sudo cp config/config.example.toml /etc/flight-sync/config.toml
+# The service can only write to /var/lib/flight-sync, so the queue has to be there
+sudo sed -i 's#^state_db = .*#state_db = "/var/lib/flight-sync/queue.db"#' /etc/flight-sync/config.toml
 sudo cp config/fa-sync.service.template /etc/systemd/system/fa-sync.service
-# Edit User=, ExecStart=, and /etc/flight-sync/env (FA_API_KEY=fi_...)
+# Edit User=, ExecStart= (see `which fa-sync`), and /etc/flight-sync/env (FA_API_KEY=fi_...)
 sudo systemctl daemon-reload
 sudo systemctl enable --now fa-sync
 sudo journalctl -u fa-sync -f

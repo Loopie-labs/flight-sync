@@ -43,7 +43,7 @@ class _SeenFile:
     mtime_ns: int
     first_seen_mono: float
     last_change_mono: float
-    settled_at_mono: float | None = None
+    settled: FileCandidate | None = None
     reason: str = "settling"
 
 
@@ -252,8 +252,13 @@ class DirectoryWatcher:
                     prev.size = st.st_size
                     prev.mtime_ns = st.st_mtime_ns
                     prev.last_change_mono = now
-                    prev.settled_at_mono = None
+                    prev.settled = None
                     prev.reason = "changed"
+
+                if prev.settled is not None:
+                    # Checked before and unchanged since. Old logs pile up, so do not reread them.
+                    out.append(prev.settled)
+                    continue
 
                 stable_for = now - prev.last_change_mono
                 if stable_for < self._cfg.settle_sec:
@@ -262,37 +267,32 @@ class DirectoryWatcher:
                     continue
 
                 if self._cfg.check_open_writers and has_open_writer(path):
-                    prev.settled_at_mono = None
                     prev.reason = "open_for_writing"
                     pending[str(path)] = prev.reason
                     continue
 
                 if not self._is_valid(path, kind):
-                    prev.settled_at_mono = None
                     prev.reason = f"invalid_or_incomplete_{kind}"
                     pending[str(path)] = prev.reason
                     continue
 
-                if prev.settled_at_mono is None:
-                    prev.settled_at_mono = now
                 prev.reason = "settled"
 
                 start_ts, end_ts = (
                     extract_ulog_window(path) if kind == "ulog" else extract_companion_window(path)
                 )
-                out.append(
-                    FileCandidate(
-                        path=path,
-                        kind=kind,
-                        size=st.st_size,
-                        mtime_ns=st.st_mtime_ns,
-                        first_seen_mono=prev.first_seen_mono,
-                        last_change_mono=prev.last_change_mono,
-                        settled_at_mono=prev.settled_at_mono,
-                        start_ts=start_ts,
-                        end_ts=end_ts,
-                    )
+                prev.settled = FileCandidate(
+                    path=path,
+                    kind=kind,
+                    size=st.st_size,
+                    mtime_ns=st.st_mtime_ns,
+                    first_seen_mono=prev.first_seen_mono,
+                    last_change_mono=prev.last_change_mono,
+                    settled_at_mono=now,
+                    start_ts=start_ts,
+                    end_ts=end_ts,
                 )
+                out.append(prev.settled)
 
         px4_files = _iter_files(self._cfg.px4_dirs, self._cfg.recursive)
         _process(px4_files, {"ulog"}, ulogs)

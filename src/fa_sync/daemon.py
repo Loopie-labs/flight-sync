@@ -54,6 +54,9 @@ class SyncEngine:
 
     def _handle_failure(self, job: UploadJob, exc: Exception) -> None:
         retryable = exc.retryable if isinstance(exc, SinkError) else True
+        if isinstance(exc, FileNotFoundError) and exc.filename:
+            # Deleted before upload. If the folder is gone too, a drive may just not be mounted.
+            retryable = not Path(exc.filename).parent.is_dir()
         if not retryable:
             self.queue.mark_state(job.id, "failed", last_error=str(exc)[:2000])
             log.error(
@@ -69,6 +72,7 @@ class SyncEngine:
             max_backoff_sec=self.cfg.retry.max_backoff_sec,
             jitter_ratio=self.cfg.retry.jitter_ratio,
             max_attempts=self.cfg.retry.max_attempts,
+            retry_after_sec=exc.retry_after_sec if isinstance(exc, SinkError) else 0.0,
         )
         if new_status == "failed":
             log.error(
@@ -104,8 +108,8 @@ class SyncEngine:
                 timeout_sec=self.cfg.notify.webhook_timeout_sec,
             )
 
-    def _enqueue_settled(self, now_mono: float) -> tuple[int, int]:
-        ulogs, companions, _pending = self.watcher.scan(now_mono=now_mono)
+    def _enqueue_settled(self, now_mono: float) -> tuple[int, int, int]:
+        ulogs, companions, pending = self.watcher.scan(now_mono=now_mono)
         known_paths = self.queue.known_paths()
         known_comp_shas = self.queue.known_companion_shas()
 
@@ -173,7 +177,8 @@ class SyncEngine:
                         "overlap_sec": pair.overlap_sec,
                     },
                 )
-        return enqueued, len(deferred)
+        settling = sum(reason.startswith("settling") for reason in pending.values())
+        return enqueued, len(deferred), settling
 
     def _process_job(self, job: UploadJob) -> bool:
         """Advance one queued job through the upload state machine. Returns True if completed."""
@@ -280,7 +285,7 @@ class SyncEngine:
     def run_once(self, now_mono: float | None = None) -> dict[str, int]:
         """Execute one scan, pairing, enqueue, and queue-processing pass."""
         now = time.monotonic() if now_mono is None else now_mono
-        enqueued, deferred = self._enqueue_settled(now)
+        enqueued, deferred, settling = self._enqueue_settled(now)
         due = self.queue.claim_due()
         completed = 0
         for job in due:
@@ -291,9 +296,31 @@ class SyncEngine:
         return {
             "enqueued": enqueued,
             "deferred": deferred,
+            "settling": settling,
             "attempted": len(due),
             "completed": completed,
         }
+
+    def run_until_settled(self) -> dict[str, int]:
+        """Repeat run_once until no file is still settling or waiting for its companion.
+
+        A single scan cannot tell whether a file is still being written, so it never uploads
+        anything unless settle_sec is 0. Files that keep changing are left for the next call.
+        """
+        limit = self.cfg.watch.settle_sec + self.cfg.pairing.grace_wait_sec
+        deadline = time.monotonic() + limit + 2.0
+        total = self.run_once()
+        while (total["settling"] or total["deferred"]) and not self._stop:
+            # Uploads take time too, so the last pass comes after the deadline, not before it.
+            last = time.monotonic() >= deadline
+            time.sleep(min(1.0, max(0.05, self.cfg.watch.settle_sec / 4)))
+            step = self.run_once()
+            for key in ("enqueued", "attempted", "completed"):
+                total[key] += step[key]
+            total["settling"], total["deferred"] = step["settling"], step["deferred"]
+            if last:
+                break
+        return total
 
     def stop(self) -> None:
         self._stop = True

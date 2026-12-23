@@ -27,10 +27,15 @@ class AgentConfig:
     log_level: str = "info"
 
 
+DEFAULT_BASE_URL = "https://api.flightassistant.app"
+DEFAULT_APP_URL = "https://flightassistant.app"
+
+
 @dataclass(frozen=True)
 class SinkConfig:
     mode: str = "api"
-    base_url: str = "https://flightassistant.app"
+    base_url: str = DEFAULT_BASE_URL
+    app_url: str = ""  # website for report links; known without setting it for the default server
     api_key_env: str = "FA_API_KEY"
     api_key: str = ""
     presign_threshold_mb: float = 95.0
@@ -173,7 +178,8 @@ def load_config(path: Path) -> Config:
 
     sink = SinkConfig(
         mode=_as_str(sink_raw, "mode", "api").lower(),
-        base_url=_as_str(sink_raw, "base_url", "https://flightassistant.app").rstrip("/"),
+        base_url=_as_str(sink_raw, "base_url", DEFAULT_BASE_URL).rstrip("/"),
+        app_url=_as_str(sink_raw, "app_url", "").rstrip("/"),
         api_key_env=api_key_env,
         api_key=resolved_api_key,
         presign_threshold_mb=_as_float(sink_raw, "presign_threshold_mb", 95.0),

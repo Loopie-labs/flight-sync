@@ -16,7 +16,8 @@ StandardError=journal
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/flight-sync
+# Creates /var/lib/flight-sync, owned by User=. Keep state_db in there: the rest is read-only.
+StateDirectory=flight-sync
 
 [Install]
 WantedBy=multi-user.target

@@ -3,7 +3,8 @@
 
 [agent]
 # Optional explicit vehicle identifier.
-# Falls back to FA_VEHICLE_ID env var, then system hostname.
+# Falls back to the FA_VEHICLE_ID env var. Used to group flights only when the log itself does not
+# name its flight controller, so give every vehicle its own value.
 vehicle_id = ""
 state_db = "~/.local/state/fa-sync/queue.db"
 scan_interval_sec = 5.0
@@ -12,7 +13,8 @@ log_level = "info"                   # "debug" | "info" | "warning" | "error"
 
 [sink]
 mode = "api"                         # "api" | "dry_run"
-base_url = "https://flightassistant.app"
+base_url = "https://api.flightassistant.app"
+# app_url = "https://logs.example.com" # Website for report links, when you host your own
 api_key_env = "FA_API_KEY"           # Reads fi_... key from environment
 presign_threshold_mb = 95            # Use presigned PUT flow at/above this size
 timeout_sec = 60.0

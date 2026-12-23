@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import PairingConfig, SinkConfig
+from . import __version__
+from .config import DEFAULT_APP_URL, DEFAULT_BASE_URL, PairingConfig, SinkConfig
 
 log = logging.getLogger("fa_sync.client")
 
@@ -25,10 +26,18 @@ _JSONL_MAX_BYTES = 50 * 1024 * 1024
 class SinkError(RuntimeError):
     """Error communicating with the upload sink."""
 
-    def __init__(self, message: str, *, status_code: int | None = None, retryable: bool = True):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retryable: bool = True,
+        retry_after_sec: float = 0.0,
+    ):
         super().__init__(message)
         self.status_code = status_code
         self.retryable = retryable
+        self.retry_after_sec = retry_after_sec
 
 
 @dataclass(frozen=True)
@@ -65,7 +74,14 @@ def _safe_filename(name: str) -> str:
 
 
 def _is_retryable_status(status: int) -> bool:
-    return status in (408, 425, 429) or status >= 500
+    # 401 and 403 are retried: a wrong API key must not drop the flights logged meanwhile.
+    return status in (401, 403, 408, 425, 429) or status >= 500
+
+
+def _retry_after(resp: http.client.HTTPResponse) -> float:
+    """Seconds the server asked us to wait, or 0. The API sends whole seconds, never a date."""
+    value = resp.getheader("Retry-After") or ""
+    return float(value) if value.isdigit() else 0.0
 
 
 def _read_json_response(resp: http.client.HTTPResponse) -> tuple[int, Any, str]:
@@ -124,14 +140,21 @@ class ApiSink:
     def __init__(self, sink_cfg: SinkConfig, pairing_cfg: PairingConfig) -> None:
         self._cfg = sink_cfg
         self._pairing_cfg = pairing_cfg
+        self._last_retry_after = 0.0
 
     def _auth_headers(self) -> dict[str, str]:
-        headers = {"User-Agent": "flight-sync/0.1.0"}
+        headers = {"User-Agent": f"flight-sync/{__version__}"}
         if self._cfg.api_key:
             headers["Authorization"] = f"Bearer {self._cfg.api_key}"
         return headers
 
     def _resolve_report_url(self, payload: dict[str, Any]) -> str | None:
+        """The flight's page on the website, or the API's report link when no website is known."""
+        app_url = self._cfg.app_url
+        if not app_url and self._cfg.base_url == DEFAULT_BASE_URL:
+            app_url = DEFAULT_APP_URL
+        if app_url:
+            return f"{app_url}/flights/{payload['id']}"
         links = payload.get("links") or {}
         rel = links.get("report") if isinstance(links, dict) else None
         if not rel:
@@ -160,6 +183,7 @@ class ApiSink:
             conn = _open_connection(url, self._cfg.timeout_sec)
             conn.request(method, _target_path(url), body=body_bytes, headers=headers)
             resp = conn.getresponse()
+            self._last_retry_after = _retry_after(resp)
             return _read_json_response(resp)
         except SinkError:
             raise
@@ -205,6 +229,7 @@ class ApiSink:
                             conn.send(chunk)
 
             resp = conn.getresponse()
+            self._last_retry_after = _retry_after(resp)
             return _read_json_response(resp)
         except SinkError:
             raise
@@ -282,6 +307,7 @@ class ApiSink:
                     f"Presign init failed ({status}): {text[:300]}",
                     status_code=status,
                     retryable=_is_retryable_status(status),
+                    retry_after_sec=self._last_retry_after,
                 )
             flight_id = str(data["id"])
             if status != 200:
@@ -300,6 +326,7 @@ class ApiSink:
                         f"Process trigger failed ({p_status}): {p_text[:300]}",
                         status_code=p_status,
                         retryable=_is_retryable_status(p_status),
+                        retry_after_sec=self._last_retry_after,
                     )
                 data = p_data
             return UploadResult(
@@ -323,6 +350,7 @@ class ApiSink:
                 f"ULog upload failed ({status}): {text[:300]}",
                 status_code=status,
                 retryable=_is_retryable_status(status),
+                retry_after_sec=self._last_retry_after,
             )
         return UploadResult(
             flight_id=str(data["id"]),
@@ -339,6 +367,7 @@ class ApiSink:
                     f"Status poll failed ({status}): {text[:300]}",
                     status_code=status,
                     retryable=_is_retryable_status(status),
+                    retry_after_sec=self._last_retry_after,
                 )
             flight_status = str(data.get("status", ""))
             if flight_status == "ready":
@@ -392,6 +421,7 @@ class ApiSink:
                 f"Companion upload failed ({status}): {text[:300]}",
                 status_code=status,
                 retryable=_is_retryable_status(status),
+                retry_after_sec=self._last_retry_after,
             )
         return "attached"
 
