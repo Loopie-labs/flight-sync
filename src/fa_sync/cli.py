@@ -5,16 +5,18 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 from . import __version__
-from .config import ConfigError, load_config
+from .config import Config, ConfigError, load_config
 from .daemon import SyncEngine
 from .logging_setup import configure_logging
 from .pairing import pair_artifacts
+from .program_logs import collect
 from .queue import UploadQueue
-from .watcher import DirectoryWatcher
+from .watcher import DirectoryWatcher, FileCandidate
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -61,6 +63,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
                     "status": j.status,
                     "pairing_status": j.pairing_status,
                     "companion_status": j.companion_status,
+                    "program_logs_status": j.logs_status,
                     "ulog": Path(j.ulog_path).name,
                     "companion": Path(j.companion_path).name if j.companion_path else None,
                     "flight_id": j.flight_id,
@@ -76,17 +79,48 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
     print(
         f"Queue: total={counts['total']} queued={counts['queued']} "
-        f"uploading={counts['uploading_ulog'] + counts['uploading_companion']} "
+        f"uploading={sum(n for s, n in counts.items() if s.startswith('uploading'))} "
         f"processing={counts['processing']} done={counts['done']} failed={counts['failed']}"
     )
     for j in recent:
         comp = f" + {Path(j.companion_path).name}" if j.companion_path else ""
+        if j.logs_status != "none":
+            comp += f" + program logs {j.logs_status}"
         err = f" err={j.last_error}" if j.last_error else ""
         fid = f" flight={j.flight_id}" if j.flight_id else ""
         print(
             f"  #{j.id} [{j.status}] {Path(j.ulog_path).name}{comp} ({j.pairing_status}){fid}{err}"
         )
     return 0
+
+
+def _newest_flight(cfg: Config, ulogs: list[FileCandidate]) -> dict[str, object] | None:
+    """What would be sent with the newest log, without keeping or sending it."""
+    if not ulogs or not cfg.program_logs.sources:
+        return None
+    ulog = max(ulogs, key=lambda u: u.end_ts)
+    shown: dict[str, object] = {"ulog": ulog.path.name}
+    if not ulog.window_known:
+        return {**shown, "problems": ["the log does not show when the flight was"]}
+    with tempfile.TemporaryDirectory() as folder:
+        found = collect(
+            cfg.program_logs.sources,
+            ulog.start_ts - cfg.program_logs.pad_before_sec,
+            ulog.end_ts + cfg.program_logs.pad_after_sec,
+            Path(folder) / "logs",
+        )
+    logs = [
+        {
+            "source": item.source,
+            "file": item.path.name,
+            "lines": item.lines,
+            "bytes": item.size,
+            "secrets_removed": item.secrets_removed,
+            "only_the_end": item.cut,
+        }
+        for item in found.logs
+    ]
+    return {**shown, "program_logs": logs, "problems": found.problems}
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
@@ -121,6 +155,9 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         ],
         "deferred_ulogs": [str(u.path) for u in deferred],
     }
+    newest = _newest_flight(cfg, ulogs)
+    if newest is not None:
+        output["newest_flight"] = newest
     print(json.dumps(output, indent=2))
     return 0
 
@@ -139,6 +176,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"OK: valid config (sink={cfg.sink.mode}, "
                 f"mode={mode}, base_url={cfg.sink.base_url})"
             )
+            if cfg.program_logs.sources:
+                print("Program logs: " + ", ".join(str(s) for s in cfg.program_logs.sources))
             if cfg.sink.mode == "api" and not cfg.sink.api_key:
                 print(f"Warning: no API key. Set {cfg.sink.api_key_env}.", file=sys.stderr)
             return 0

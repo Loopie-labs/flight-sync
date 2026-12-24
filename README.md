@@ -10,9 +10,10 @@ Runs on Jetson, VOXL, Raspberry Pi, and standard Linux hosts with **zero third-p
 ## Features
 
 - **ULog-only by default, companion opt-in:** Watch PX4 `.ulg` directories out of the box; optionally add ROS 2 `.mcap` or `.jsonl` directories to pair companion logs from the same flight window.
+- **Your programs' logs, opt-in:** Sends what your Docker containers, systemd services and text log files wrote during the flight, after removing likely secrets on the vehicle. No change to your code.
 - **Safe completion detection:** Ignores temp/active files, enforces size + mtime stability (`settle_sec`), checks for open writers (`/proc/*/fd` on Linux, `lsof` fallback on macOS), and validates file headers/footers (`.ulg` magic, `.mcap` header **and** footer magic, `.jsonl` trailing JSON line).
 - **1-to-1 time-window pairing:** Pairs back-to-back flights by overlap duration (tie-break: closest midpoint) on a single-host clock and attaches a lightweight JSON manifest. Never blocks `.ulg` uploads if no companion log arrives within `grace_wait_sec`.
-- **Offline-first SQLite queue & idempotent retries:** Persists upload state (`queued` → `uploading_ulog` → `processing` → `uploading_companion` → `done` | `failed`) in WAL mode with local SHA-256 deduplication, server-side `X-Content-SHA256` idempotency, and capped exponential backoff with jitter.
+- **Offline-first SQLite queue & idempotent retries:** Persists upload state (`queued` → `uploading_ulog` → `processing` → `uploading_logs` → `uploading_companion` → `done` | `failed`) in WAL mode with local SHA-256 deduplication, server-side `X-Content-SHA256` idempotency, and capped exponential backoff with jitter.
 - **FlightAssistant `/v1/` API & custom/dry-run sinks:** Supports `https://api.flightassistant.app` with `fi_` API keys, self-hosted/mock endpoints, or local `dry_run` output bundles. Streams files in 1 MB chunks and uses presigned `PUT` for large `.ulg` files.
 - **Structured logs & optional webhook:** Text or JSON logs, optional report URL printing, and non-fatal webhook POST on completion.
 
@@ -75,7 +76,31 @@ grace_wait_sec = 20.0
 
 When `companion_dirs` is empty (or `pairing.enabled = false`), `grace_wait_sec` is skipped and `.ulg` files enqueue immediately after settling.
 
-### 3. Dry-run / Self-hosted
+### 3. Your programs' text logs
+
+List where your programs log, once:
+
+```toml
+[program_logs]
+sources = ["docker:autonomy", "service:planner", "~/.ros/log"]
+```
+
+| Source | What it reads | Right it needs |
+| --- | --- | --- |
+| `docker:<container>` | `docker logs`, both outputs | Use of Docker |
+| `service:<unit>` | `journalctl --unit`, system services | Group `systemd-journal` |
+| A file or folder | `.log`, `.txt`, `.out`, `.err` and numbered ones such as `.log.1`, also in subfolders | Read access |
+
+- **Only the flight:** from 60 s before the flight to 30 s after it (`pad_before_sec`, `pad_after_sec`). The upload waits for those 30 s.
+- **Times:** each file needs lines that start with a date and time or seconds since 1970, as ROS, Docker and most loggers write. A line without a time stays with the line before it. A file without any is left out.
+- **Secrets:** passwords, tokens, keys and logins in web addresses are replaced with `[removed]` on the vehicle. This finds the common forms, **not every secret**. Logs can also hold positions and names. Look before you send: `fa-sync inspect` shows how much each source gives for the newest flight, and `mode = "dry_run"` writes the exact files.
+- **Limits:** 20 files, about 19 MB each and 57 MB together per flight. Of a longer log, the end is kept.
+- **Collected at once:** the logs are copied to `<state_db>-program-logs`, readable only by the service's user, until they are sent. They survive an outage and a container that is removed.
+- **Problems:** a source that is missing or not readable is named in the log and skipped, and so is one that takes more than 60 s. With less than 500 MB free on the disk, no logs are collected. The flight is uploaded anyway, also when the server is too old to take program logs.
+
+The flight's time is that of the `.ulg` file's last write. If the log was copied here later, its GPS time is used. A copied log without GPS time gets the wrong time, so copy it with its date (`cp -p`, `scp -p`, `rsync -t`).
+
+### 4. Dry-run / Self-hosted
 
 ```toml
 [sink]
@@ -83,7 +108,7 @@ mode = "dry_run"
 dry_run_dir = "./dry-run-out"
 ```
 
-Each flight produces `<dry_run_dir>/<ulog_sha256[:12]>/` containing `manifest.json`, `payload_summary.json`, and copies of the artifacts.
+Each flight produces `<dry_run_dir>/<ulog_sha256[:12]>/` containing `manifest.json`, `payload_summary.json`, and copies of the artifacts, with program logs in `program_logs/`.
 
 ## CLI Reference
 
@@ -93,7 +118,7 @@ Each flight produces `<dry_run_dir>/<ulog_sha256[:12]>/` containing `manifest.js
 | `fa-sync once --config <path>` | Upload what is there now, then exit. Waits `settle_sec` (and `grace_wait_sec` for a companion log) first. |
 | `fa-sync status --config <path> [--json]` | Show queue counts and recent uploads. |
 | `fa-sync retry --config <path>` | Requeue failed jobs for immediate retry. |
-| `fa-sync inspect --config <path>` | Show detected files, stability state, and prospective pairs without uploading. Waits `settle_sec` first. |
+| `fa-sync inspect --config <path>` | Show detected files, stability state, prospective pairs, and the newest flight's program logs without uploading. Waits `settle_sec` first. |
 | `fa-sync validate-config --config <path>` | Parse and validate the TOML configuration. |
 
 ## FlightAssistant `/v1/` API Contract
@@ -102,8 +127,9 @@ Each flight produces `<dry_run_dir>/<ulog_sha256[:12]>/` containing `manifest.js
    - Files `< presign_threshold_mb` (default `95` MB): `multipart/form-data` with `file`, `sha256`, and optional `manifest`.
    - Files `>= presign_threshold_mb`: JSON `{"filename", "size", "sha256", "manifest"}` → streaming `PUT` to `upload.url` → `POST /v1/flights/{id}/process`.
    - Repeated retries with the same `X-Content-SHA256` return `200 OK` idempotently with the existing flight record.
-2. **Wait for ready:** Poll `GET /v1/flights/{id}` until `status == "ready"` (when companion upload or `wait_for_ready = true`).
-3. **Attach companion (if paired):** `POST /v1/flights/{id}/companion` as `multipart/form-data` with `manifest` JSON and `files` (`.mcap` ≤ 100 MB or `.jsonl`/`.ndjson` ≤ 50 MB). Oversized companions are skipped with status `skipped_too_large` without failing the flight.
+2. **Wait for ready:** Poll `GET /v1/flights/{id}` until `status == "ready"` (when there is a companion file or program log, or `wait_for_ready = true`).
+3. **Attach program logs (if any):** `POST /v1/flights/{id}/companion` as `multipart/form-data` with one `logs` part per text file.
+4. **Attach companion (if paired):** `POST /v1/flights/{id}/companion` as `multipart/form-data` with `manifest` JSON and `files` (`.mcap` ≤ 100 MB or `.jsonl`/`.ndjson` ≤ 50 MB). Oversized companions are skipped with status `skipped_too_large` without failing the flight.
 
 ## systemd Service
 
@@ -114,6 +140,7 @@ sudo cp config/config.example.toml /etc/flight-sync/config.toml
 sudo sed -i 's#^state_db = .*#state_db = "/var/lib/flight-sync/queue.db"#' /etc/flight-sync/config.toml
 sudo cp config/fa-sync.service.template /etc/systemd/system/fa-sync.service
 # Edit User=, ExecStart= (see `which fa-sync`), and /etc/flight-sync/env (FA_API_KEY=fi_...)
+# For [program_logs], also SupplementaryGroups=. The service has its own /tmp, so it cannot read logs there.
 sudo systemctl daemon-reload
 sudo systemctl enable --now fa-sync
 sudo journalctl -u fa-sync -f

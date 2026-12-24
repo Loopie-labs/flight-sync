@@ -19,6 +19,15 @@ _ULOG_TAIL_BYTES = 64 * 1024
 _ULOG_MAX_MESSAGE = 8 * 1024
 _ULOG_MIN_CHAIN = 8
 _ULOG_TYPES = frozenset(b"ABCDFILMOPQRS")
+_ULOG_GPS_SCAN_BYTES = 8 * 1024 * 1024
+_ULOG_GPS_TOPICS = ("vehicle_gps_position", "sensor_gps")
+_ULOG_SIZES = {
+    **dict.fromkeys(("uint64_t", "int64_t", "double"), 8),
+    **dict.fromkeys(("uint32_t", "int32_t", "float"), 4),
+    **dict.fromkeys(("uint16_t", "int16_t"), 2),
+    **dict.fromkeys(("uint8_t", "int8_t", "bool", "char"), 1),
+}
+_COPIED_AFTER_SEC = 60.0
 _MAX_FLIGHT_US = 7 * 24 * 3600 * 1_000_000
 MCAP_FOOTER = struct.Struct("<BQQQI")  # opcode, length, summary start, summary offsets, CRC
 _INFO_KEYS = frozenset({"ver_sw", "ver_sw_release", "sys_name", "ver_hw", "ver_sw_branch"})
@@ -128,18 +137,72 @@ def discover_metadata(vehicle_id_override: str, ulog_path: Path | None) -> dict[
 
 
 def extract_ulog_window(path: Path) -> tuple[float, float]:
-    """Return estimated [start_utc_s, end_utc_s] for a PX4 ULog file.
+    """Return estimated [start_utc_s, end_utc_s] for a PX4 ULog file."""
+    start, end, _known = ulog_window(path)
+    return start, end
 
-    The end is the file's last write. Linux keeps no usable creation time, so the start comes from
-    the length of the log itself.
+
+def ulog_window(path: Path) -> tuple[float, float, bool]:
+    """Start and end of a PX4 ULog file, and whether they are more than a guess.
+
+    The end is the file's last write, on the clock the companion's programs use too. A log copied
+    here later was written long after the flight. The GPS time in it shows that, and then counts.
+    Linux keeps no usable creation time, so the start comes from the length of the log itself.
     """
     start, end = _file_time_bounds(path)
-    duration = _ulog_duration_s(path)
-    return (end - duration, end) if duration is not None else (start, end)
+    times = _ulog_times(path)
+    if times is None:
+        return start, end, False
+    start_us, last_us = times
+    gps = _ulog_gps_offset(path)
+    if gps is not None and end - (gps + last_us / 1e6) > _COPIED_AFTER_SEC:
+        end = gps + last_us / 1e6
+    return end - (last_us - start_us) / 1e6, end, True
 
 
-def _ulog_duration_s(path: Path) -> float | None:
-    """Seconds from the header's timestamp to the last data message, read from the file's tail."""
+def _ulog_gps_offset(path: Path) -> float | None:
+    """UTC minus the log's own time, from the first GPS message that has UTC."""
+    try:
+        with path.open("rb") as fh:
+            data = fh.read(_ULOG_GPS_SCAN_BYTES)
+    except OSError:
+        return None
+    utc_at: dict[str, int] = {}
+    topics: dict[int, int] = {}
+    pos = 16
+    while pos + 3 <= len(data):
+        size, kind = struct.unpack_from("<HB", data, pos)
+        body, pos = pos + 3, pos + 3 + size
+        if pos > len(data) or kind not in _ULOG_TYPES:
+            break
+        if kind == ord("F"):
+            name, _, fields = data[body:pos].decode("ascii", "ignore").partition(":")
+            if name in _ULOG_GPS_TOPICS:
+                offset = 0
+                for item in fields.split(";"):
+                    type_name, _, field_name = item.partition(" ")
+                    if field_name == "time_utc_usec":
+                        utc_at[name] = offset
+                        break
+                    if type_name not in _ULOG_SIZES:
+                        break
+                    offset += _ULOG_SIZES[type_name]
+        elif kind == ord("A") and size > 3:
+            name = data[body + 3 : pos].decode("ascii", "ignore")
+            if name in utc_at:
+                topics[struct.unpack_from("<H", data, body + 1)[0]] = utc_at[name]
+        elif kind == ord("D") and size >= 10 and topics:
+            offset = topics.get(struct.unpack_from("<H", data, body)[0], -1)
+            if 0 <= offset <= size - 10:
+                at_us = struct.unpack_from("<Q", data, body + 2)[0]
+                utc_us = struct.unpack_from("<Q", data, body + 2 + offset)[0]
+                if 1.5e15 < utc_us < 4e15:  # 0 or a date long ago without a fix
+                    return (utc_us - at_us) / 1e6
+    return None
+
+
+def _ulog_times(path: Path) -> tuple[int, int] | None:
+    """The header's timestamp and that of the last data message, read from the file's tail."""
     try:
         with path.open("rb") as fh:
             header = fh.read(16)
@@ -169,7 +232,7 @@ def _ulog_duration_s(path: Path) -> float | None:
             count += 1
         else:
             if count >= _ULOG_MIN_CHAIN and last_us >= start_us:
-                return (last_us - start_us) / 1e6
+                return start_us, last_us
     return None
 
 

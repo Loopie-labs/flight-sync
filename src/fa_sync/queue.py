@@ -15,6 +15,7 @@ VALID_STATUSES = (
     "uploading_ulog",
     "processing",
     "uploading_companion",
+    "uploading_logs",
     "done",
     "failed",
 )
@@ -41,6 +42,8 @@ CREATE TABLE IF NOT EXISTS uploads (
 CREATE INDEX IF NOT EXISTS idx_uploads_status_next ON uploads (status, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_uploads_companion_sha ON uploads (companion_sha256);
 """
+# Added after the first release; an existing queue gets them when it is opened.
+_LATER_COLUMNS = {"logs_status": "TEXT NOT NULL DEFAULT 'none'"}
 
 
 @dataclass(frozen=True)
@@ -61,6 +64,7 @@ class UploadJob:
     last_error: str | None
     created_at: float
     updated_at: float
+    logs_status: str = "none"
 
     @property
     def manifest(self) -> dict[str, Any]:
@@ -98,6 +102,10 @@ class UploadQueue:
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA busy_timeout=15000;")
         self._conn.executescript(_SCHEMA)
+        present = {row["name"] for row in self._conn.execute("PRAGMA table_info(uploads)")}
+        for name, kind in _LATER_COLUMNS.items():
+            if name not in present:
+                self._conn.execute(f"ALTER TABLE uploads ADD COLUMN {name} {kind}")
         self._conn.commit()
 
     def close(self) -> None:
@@ -127,6 +135,7 @@ class UploadQueue:
             last_error=row["last_error"],
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
+            logs_status=str(row["logs_status"]),
         )
 
     def has_ulog_sha(self, ulog_sha256: str) -> bool:
@@ -160,6 +169,7 @@ class UploadQueue:
         companion_sha256: str | None,
         pairing_status: str,
         manifest: dict[str, Any],
+        has_logs: bool = False,
         now: float | None = None,
     ) -> bool:
         """Insert a new upload job. Returns False if ulog_sha256 already exists."""
@@ -171,8 +181,8 @@ class UploadQueue:
                 INSERT INTO uploads (
                     ulog_sha256, ulog_path, companion_path, companion_sha256,
                     pairing_status, manifest_json, status, companion_status,
-                    attempts, next_attempt_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?)
+                    logs_status, attempts, next_attempt_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, 0, ?, ?, ?)
                 """,
                 (
                     ulog_sha256,
@@ -182,6 +192,7 @@ class UploadQueue:
                     pairing_status,
                     json.dumps(manifest, separators=(",", ":")),
                     companion_status,
+                    "pending" if has_logs else "none",
                     ts,
                     ts,
                     ts,
@@ -197,7 +208,7 @@ class UploadQueue:
         rows = self._conn.execute(
             """
             SELECT * FROM uploads
-            WHERE status IN ('queued', 'uploading_ulog', 'processing', 'uploading_companion')
+            WHERE status NOT IN ('done', 'failed')
               AND next_attempt_at <= ?
             ORDER BY id ASC
             LIMIT ?
@@ -214,6 +225,7 @@ class UploadQueue:
         flight_id: str | None = None,
         report_url: str | None = None,
         companion_status: str | None = None,
+        logs_status: str | None = None,
         last_error: str | None = None,
         now: float | None = None,
     ) -> None:
@@ -231,7 +243,10 @@ class UploadQueue:
         if companion_status is not None:
             sets.append("companion_status = ?")
             params.append(companion_status)
-        if status in ("processing", "uploading_companion", "done"):
+        if logs_status is not None:
+            sets.append("logs_status = ?")
+            params.append(logs_status)
+        if status in ("processing", "uploading_companion", "uploading_logs", "done"):
             sets.append("attempts = 0")
             sets.append("next_attempt_at = ?")
             params.append(ts)
@@ -296,6 +311,7 @@ class UploadQueue:
             UPDATE uploads
             SET status = CASE
                     WHEN flight_id IS NULL THEN 'queued'
+                    WHEN logs_status = 'pending' THEN 'processing'
                     WHEN companion_status = 'pending' THEN 'uploading_companion'
                     ELSE 'processing'
                 END,

@@ -7,8 +7,9 @@ Thanks for helping keep `flight-sync` small, boring, and reliable.
 This repository intentionally handles **only**:
 1. Detecting completed PX4 `.ulg` logs and optional companion `.mcap` / `.jsonl` logs.
 2. Pairing companion logs with `.ulg` files by flight time window.
-3. Queueing uploads safely offline with deduplication and exponential backoff.
-4. Uploading artifacts and emitting concise logs / optional report-URL webhooks.
+3. Collecting the text logs of the user's own programs for the time of a flight, when configured.
+4. Queueing uploads safely offline with deduplication and exponential backoff.
+5. Uploading artifacts and emitting concise logs / optional report-URL webhooks.
 
 Flight diagnostics, anomaly detection, and fleet baselines belong on the server side, not in this daemon.
 

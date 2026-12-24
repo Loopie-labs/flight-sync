@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import WatchConfig
-from .metadata import ULOG_MAGIC, extract_companion_window, extract_ulog_window
+from .metadata import ULOG_MAGIC, extract_companion_window, ulog_window
 
 log = logging.getLogger("fa_sync.watcher")
 
@@ -35,6 +35,7 @@ class FileCandidate:
     settled_at_mono: float
     start_ts: float
     end_ts: float
+    window_known: bool = True  # False: only the file's dates, not the flight's
 
 
 @dataclass
@@ -278,8 +279,8 @@ class DirectoryWatcher:
 
                 prev.reason = "settled"
 
-                start_ts, end_ts = (
-                    extract_ulog_window(path) if kind == "ulog" else extract_companion_window(path)
+                start_ts, end_ts, known = (
+                    ulog_window(path) if kind == "ulog" else (*extract_companion_window(path), True)
                 )
                 prev.settled = FileCandidate(
                     path=path,
@@ -291,6 +292,7 @@ class DirectoryWatcher:
                     settled_at_mono=now,
                     start_ts=start_ts,
                     end_ts=end_ts,
+                    window_known=known,
                 )
                 out.append(prev.settled)
 
