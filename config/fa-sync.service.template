@@ -7,6 +7,9 @@ Wants=network-online.target
 Type=simple
 User=ubuntu
 Group=ubuntu
+# Only for [program_logs]: systemd-journal may read services' logs. The docker group may read container
+# logs, but it also gives full control of this computer.
+# SupplementaryGroups=systemd-journal docker
 EnvironmentFile=-/etc/flight-sync/env
 ExecStart=/usr/local/bin/fa-sync run --config /etc/flight-sync/config.toml
 Restart=on-failure

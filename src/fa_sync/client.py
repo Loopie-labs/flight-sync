@@ -425,6 +425,46 @@ class ApiSink:
             )
         return "attached"
 
+    def upload_program_logs(self, flight_id: str, files: list[Path]) -> str:
+        """Attach text logs. A server that refuses or does not know them never fails the flight."""
+        error = self._send_logs(flight_id, files)
+        refused = files if error else []
+        if error and len(files) > 1:
+            # One file nobody can read must not cost the others.
+            refused = []
+            for path in files:
+                if reason := self._send_logs(flight_id, [path]):
+                    refused.append(path)
+                    error = reason
+        if refused:
+            log.warning(
+                "the server did not take these program logs",
+                extra={
+                    "flight_id": flight_id,
+                    "files": [path.name for path in refused],
+                    "error": error,
+                },
+            )
+        return "attached" if len(refused) < len(files) else "refused"
+
+    def _send_logs(self, flight_id: str, files: list[Path]) -> str | None:
+        """Send them in one request. Returns why the server refused them, or None."""
+        status, _data, text = self._request_multipart(
+            f"/v1/flights/{flight_id}/companion",
+            fields=[],
+            files=[("logs", path, "text/plain; charset=utf-8") for path in files],
+        )
+        if status in (200, 201, 202):
+            return None
+        if status == 409 or _is_retryable_status(status):  # 409: its data is being loaded
+            raise SinkError(
+                f"Program log upload failed ({status}): {text[:300]}",
+                status_code=status,
+                retryable=True,
+                retry_after_sec=self._last_retry_after,
+            )
+        return f"{status}: {text[:300]}"
+
 
 class DryRunSink:
     """Writes artifacts and manifest to a local directory without network calls."""
@@ -456,6 +496,15 @@ class DryRunSink:
         self._flight_dirs[flight_id] = out_dir
         report_path = (out_dir / "payload_summary.json").resolve()
         return UploadResult(flight_id=flight_id, status="ready", report_url=report_path.as_uri())
+
+    def upload_program_logs(self, flight_id: str, files: list[Path]) -> str:
+        out_dir = self._flight_dirs.get(flight_id) or self._dir_for(
+            flight_id.removeprefix("dryrun-")
+        )
+        (out_dir / "program_logs").mkdir(exist_ok=True)
+        for path in files:
+            shutil.copy2(path, out_dir / "program_logs" / path.name)
+        return "attached"
 
     def poll_ready(self, flight_id: str) -> dict[str, Any]:
         return {"id": flight_id, "status": "ready"}

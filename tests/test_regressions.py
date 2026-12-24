@@ -109,9 +109,9 @@ def test_once_and_inspect_wait_for_files_to_settle(
 def test_settled_files_are_read_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ulog_with_data(tmp_path / "f.ulg", 3)
     reads: list[Path] = []
-    real = metadata.extract_ulog_window
+    real = metadata.ulog_window
     monkeypatch.setattr(
-        watcher_module, "extract_ulog_window", lambda path: reads.append(path) or real(path)
+        watcher_module, "ulog_window", lambda path: reads.append(path) or real(path)
     )
     watcher = DirectoryWatcher(WatchConfig(px4_dirs=(tmp_path,), settle_sec=0.0))
     for now in (1.0, 2.0, 3.0):
@@ -161,9 +161,7 @@ def test_report_link_opens_in_a_browser(sink: SinkConfig, expected: str) -> None
 
 
 @pytest.mark.parametrize(("folder_gone", "status"), [(False, "failed"), (True, "uploading_ulog")])
-def test_deleted_log_is_not_retried_forever(
-    tmp_path: Path, folder_gone: bool, status: str
-) -> None:
+def test_deleted_log_is_not_retried_forever(tmp_path: Path, folder_gone: bool, status: str) -> None:
     logs = tmp_path / "logs"
     logs.mkdir()
     log = ulog_with_data(logs / "f.ulg", 3)

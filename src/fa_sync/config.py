@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,6 +69,22 @@ class PairingConfig:
 
 
 @dataclass(frozen=True)
+class LogSource:
+    kind: str  # "docker" | "service" | "path"
+    name: str
+
+    def __str__(self) -> str:
+        return self.name if self.kind == "path" else f"{self.kind}:{self.name}"
+
+
+@dataclass(frozen=True)
+class ProgramLogsConfig:
+    sources: tuple[LogSource, ...] = ()
+    pad_before_sec: float = 60.0
+    pad_after_sec: float = 30.0
+
+
+@dataclass(frozen=True)
 class RetryConfig:
     max_attempts: int = 0
     initial_backoff_sec: float = 5.0
@@ -89,6 +106,7 @@ class Config:
     sink: SinkConfig = field(default_factory=SinkConfig)
     watch: WatchConfig = field(default_factory=WatchConfig)
     pairing: PairingConfig = field(default_factory=PairingConfig)
+    program_logs: ProgramLogsConfig = field(default_factory=ProgramLogsConfig)
     retry: RetryConfig = field(default_factory=RetryConfig)
     notify: NotifyConfig = field(default_factory=NotifyConfig)
 
@@ -142,6 +160,21 @@ def _as_str_tuple(section: dict[str, Any], key: str, default: tuple[str, ...]) -
     return tuple(value)
 
 
+def _log_source(raw: str, base_dir: Path) -> LogSource:
+    kind, colon, name = raw.strip().partition(":")
+    if colon and re.fullmatch(r"[A-Za-z_-]+", kind):
+        # The name becomes an argument of a command, so it must not look like an option.
+        if kind not in ("docker", "service") or not re.fullmatch(r"[A-Za-z0-9][\w.@:\\-]*", name):
+            raise ConfigError(
+                f"program_logs.sources: '{raw}' must be docker:<container>, service:<unit>, "
+                "or the path of a file or folder"
+            )
+        return LogSource(kind, name)
+    if not raw.strip():
+        raise ConfigError("program_logs.sources must not contain an empty entry")
+    return LogSource("path", str(_expand_path(raw.strip(), base_dir)))
+
+
 def load_config(path: Path) -> Config:
     """Load, resolve, and validate a TOML configuration file."""
     cfg_path = path.expanduser().resolve()
@@ -161,6 +194,7 @@ def load_config(path: Path) -> Config:
     pairing_raw = _require_section(raw, "pairing")
     retry_raw = _require_section(raw, "retry")
     notify_raw = _require_section(raw, "notify")
+    logs_raw = _require_section(raw, "program_logs")
 
     agent = AgentConfig(
         vehicle_id=_as_str(agent_raw, "vehicle_id", ""),
@@ -215,6 +249,14 @@ def load_config(path: Path) -> Config:
         max_companion_mb=_as_float(pairing_raw, "max_companion_mb", 100.0),
     )
 
+    program_logs = ProgramLogsConfig(
+        sources=tuple(
+            dict.fromkeys(_log_source(s, base_dir) for s in _as_str_tuple(logs_raw, "sources", ()))
+        ),
+        pad_before_sec=_as_float(logs_raw, "pad_before_sec", 60.0),
+        pad_after_sec=_as_float(logs_raw, "pad_after_sec", 30.0),
+    )
+
     retry = RetryConfig(
         max_attempts=_as_int(retry_raw, "max_attempts", 0),
         initial_backoff_sec=_as_float(retry_raw, "initial_backoff_sec", 5.0),
@@ -238,6 +280,7 @@ def load_config(path: Path) -> Config:
         sink=sink,
         watch=watch,
         pairing=pairing,
+        program_logs=program_logs,
         retry=retry,
         notify=notify,
     )
@@ -283,6 +326,11 @@ def validate_config(cfg: Config) -> None:
     if cfg.pairing.max_companion_mb <= 0:
         raise ConfigError("pairing.max_companion_mb must be > 0")
 
+    if not all(
+        0 <= pad <= 3600
+        for pad in (cfg.program_logs.pad_before_sec, cfg.program_logs.pad_after_sec)
+    ):
+        raise ConfigError("program_logs pad windows must be between 0 and 3600")
     if cfg.retry.max_attempts < 0:
         raise ConfigError("retry.max_attempts must be >= 0")
     if cfg.retry.initial_backoff_sec <= 0:

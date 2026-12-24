@@ -42,6 +42,14 @@ pad_after_sec = 30.0                 # Companion may finalize after ULog
 grace_wait_sec = 20.0                # Wait for companion after ULog settles before uploading unpaired
 max_companion_mb = 100               # .mcap limit (100 MB); .jsonl/.ndjson capped at 50 MB
 
+[program_logs]
+# Text logs of your own programs, sent with each flight. Off while this list is empty.
+# Only the time around the flight is sent. See the README for formats and for what is removed.
+sources = []
+# sources = ["docker:autonomy", "service:planner", "~/.ros/log"]
+pad_before_sec = 60.0                # Also take what they logged this long before the flight
+pad_after_sec = 30.0                 # ... and after it; the upload waits this long
+
 [retry]
 max_attempts = 0                     # 0 = retry forever with capped exponential backoff
 initial_backoff_sec = 5.0
