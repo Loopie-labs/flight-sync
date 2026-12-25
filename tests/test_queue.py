@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import random
+import threading
+import time
 from pathlib import Path
 
 from fa_sync.queue import UploadQueue, compute_backoff
@@ -78,3 +80,34 @@ def test_backoff_bounds() -> None:
     assert compute_backoff(20, 5.0, 100.0, 0.0) == 100.0
     jittered = compute_backoff(3, 5.0, 100.0, 0.2, rng=rng)
     assert 16.0 <= jittered <= 24.0
+
+
+def test_a_new_queue_can_be_opened_by_several_at_once(tmp_path: Path) -> None:
+    """The service and `fa-sync status` may both be the first to open the queue."""
+    problems: list[Exception] = []
+
+    def open_queue(db: Path, start: threading.Barrier) -> None:
+        try:
+            start.wait()
+            UploadQueue(db).close()
+        except Exception as exc:
+            problems.append(exc)
+
+    for round_number in range(60):
+        start = threading.Barrier(4)
+        db = tmp_path / f"{round_number}.db"
+        openers = [threading.Thread(target=open_queue, args=(db, start)) for _ in range(4)]
+        for opener in openers:
+            opener.start()
+        for opener in openers:
+            opener.join()
+    assert problems == []
+
+
+def test_status_does_not_wait_for_a_service_that_is_writing(tmp_path: Path) -> None:
+    with UploadQueue(tmp_path / "q.db") as service:
+        service._conn.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        with UploadQueue(tmp_path / "q.db") as status:
+            assert status.stats() is not None
+        assert time.monotonic() - started < 5

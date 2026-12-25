@@ -99,14 +99,49 @@ class UploadQueue:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA busy_timeout=15000;")
-        self._conn.executescript(_SCHEMA)
-        present = {row["name"] for row in self._conn.execute("PRAGMA table_info(uploads)")}
-        for name, kind in _LATER_COLUMNS.items():
-            if name not in present:
-                self._conn.execute(f"ALTER TABLE uploads ADD COLUMN {name} {kind}")
+        try:
+            self._use_wal()
+            self._prepare_tables()
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def _use_wal(self) -> None:
+        """Turn WAL on. SQLite does not wait for others here, whatever the busy timeout says."""
+        deadline = time.monotonic() + 15.0
+        while True:
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL;")
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+
+    def _prepare_tables(self) -> None:
+        """Create or extend the tables, one process at a time.
+
+        The service and a command such as `fa-sync status` may both open a new queue.
+        """
+        if {"id", *_LATER_COLUMNS} <= self._columns():
+            return  # up to date: do not wait for a service that is writing
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            for statement in _SCHEMA.split(";"):
+                if statement.strip():
+                    self._conn.execute(statement)
+            present = self._columns()
+            for name, kind in _LATER_COLUMNS.items():
+                if name not in present:
+                    self._conn.execute(f"ALTER TABLE uploads ADD COLUMN {name} {kind}")
+        except BaseException:
+            self._conn.rollback()
+            raise
         self._conn.commit()
+
+    def _columns(self) -> set[str]:
+        return {row["name"] for row in self._conn.execute("PRAGMA table_info(uploads)")}
 
     def close(self) -> None:
         self._conn.close()
