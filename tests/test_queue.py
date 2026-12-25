@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import random
 import threading
+import time
 from pathlib import Path
 
 from fa_sync.queue import UploadQueue, compute_backoff
@@ -101,3 +102,12 @@ def test_a_new_queue_can_be_opened_by_several_at_once(tmp_path: Path) -> None:
         for opener in openers:
             opener.join()
     assert problems == []
+
+
+def test_status_does_not_wait_for_a_service_that_is_writing(tmp_path: Path) -> None:
+    with UploadQueue(tmp_path / "q.db") as service:
+        service._conn.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        with UploadQueue(tmp_path / "q.db") as status:
+            assert status.stats() is not None
+        assert time.monotonic() - started < 5

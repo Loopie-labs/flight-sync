@@ -124,12 +124,14 @@ class UploadQueue:
 
         The service and a command such as `fa-sync status` may both open a new queue.
         """
+        if {"id", *_LATER_COLUMNS} <= self._columns():
+            return  # up to date: do not wait for a service that is writing
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             for statement in _SCHEMA.split(";"):
                 if statement.strip():
                     self._conn.execute(statement)
-            present = {row["name"] for row in self._conn.execute("PRAGMA table_info(uploads)")}
+            present = self._columns()
             for name, kind in _LATER_COLUMNS.items():
                 if name not in present:
                     self._conn.execute(f"ALTER TABLE uploads ADD COLUMN {name} {kind}")
@@ -137,6 +139,9 @@ class UploadQueue:
             self._conn.rollback()
             raise
         self._conn.commit()
+
+    def _columns(self) -> set[str]:
+        return {row["name"] for row in self._conn.execute("PRAGMA table_info(uploads)")}
 
     def close(self) -> None:
         self._conn.close()
