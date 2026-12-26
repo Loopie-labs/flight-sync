@@ -22,7 +22,7 @@ Runs on Jetson, VOXL, Raspberry Pi, and standard Linux hosts with **zero third-p
 Install with `pipx` (recommended on companion computers):
 
 ```bash
-pipx install git+https://github.com/Loopie-labs/flight-sync.git@v0.3.0
+pipx install git+https://github.com/Loopie-labs/flight-sync.git@v0.4.0
 ```
 
 Or install into a virtual environment:
